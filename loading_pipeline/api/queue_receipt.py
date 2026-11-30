@@ -1,4 +1,5 @@
 """Publish a validated request once on the runner's persistent queue volume."""
+
 import fcntl
 import hashlib
 import json
@@ -8,11 +9,11 @@ import tempfile
 from pathlib import Path
 
 
-class QueueFull(Exception):
+class QueueFullError(Exception):
     pass
 
 
-class RequestConflict(ValueError):
+class RequestConflictError(ValueError):
     pass
 
 
@@ -33,7 +34,8 @@ def _write(path, data):
 
 def publish_once(queue, key, payload, allocate_id, queue_path, capacity):
     if not re.fullmatch(r'[a-f0-9]{64}', key):
-        raise ValueError('Invalid load request key')
+        msg = 'Invalid load request key'
+        raise ValueError(msg)
     queue = Path(queue)
     receipts = queue.parent / 'loading_request_receipts'
     receipts.mkdir(exist_ok=True)
@@ -44,19 +46,23 @@ def publish_once(queue, key, payload, allocate_id, queue_path, capacity):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not target.exists():
             if len(os.listdir(queue)) >= capacity:
-                raise QueueFull
+                raise QueueFullError
             run_id = allocate_id()
             with tempfile.TemporaryDirectory(dir=receipts) as scratch:
                 staged = Path(scratch) / 'request'
                 staged.mkdir()
-                _write(staged / 'receipt.json', json.dumps({'run_id': run_id, 'fingerprint': fingerprint}))
+                _write(
+                    staged / 'receipt.json',
+                    json.dumps({'run_id': run_id, 'fingerprint': fingerprint}),
+                )
                 _write(staged / 'pending', canonical)
                 _sync(staged)
                 staged.rename(target)
                 _sync(receipts)
         receipt = json.loads((target / 'receipt.json').read_text())
         if receipt['fingerprint'] != fingerprint:
-            raise RequestConflict('This request key already identifies a different load')
+            msg = 'This request key already identifies a different load'
+            raise RequestConflictError(msg)
         pending = target / 'pending'
         if pending.exists():
             # A single rename both publishes to Luigi and consumes the right to

@@ -260,10 +260,16 @@ class CallsetEndpointContractTests(SimpleTestCase):
         from pathlib import Path
         source = Path(__file__).parents[1] / 'views/apis/data_manager_api.py'
         tree = ast.parse(source.read_text())
-        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
-        function.decorator_list = []
-        context = {'settings': SimpleNamespace(), 'json': json, 'create_json_response': lambda value, status=200: (status, value), **namespace}
-        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), 'exec'), context)
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {name, '_check_staged_type'}]
+        for function in functions:
+            function.decorator_list = []
+        context = {
+            'settings': SimpleNamespace(STAGED_SAMPLE_TYPE_REQUIRED=False),
+            'json': json,
+            'create_json_response': lambda value, status=200: (status, value),
+            **namespace,
+        }
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), 'exec'), context)
         return context[name]
 
     def test_validation_returns_token_and_checks_version_after_header(self):

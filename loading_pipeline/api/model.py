@@ -51,7 +51,8 @@ class LoadingPipelineRequest(PipelineRunnerRequest):
     @model_validator(mode='after')
     def validate_callset_identity(self):
         self.callset_identity = normalize_identity(
-            self.callset_path, self.callset_identity,
+            self.callset_path,
+            self.callset_identity,
         )
         verify_callset_identity(self.callset_path, self.callset_identity)
         return self

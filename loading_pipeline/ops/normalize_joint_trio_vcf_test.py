@@ -118,10 +118,14 @@ class IntakeTest(unittest.TestCase):
         contig = 'HLA-A*01:01:01:01'
         self.reference['contigs'][contig] = 3503
         header = HEADER.replace(
-            '##FORMAT=', f'##contig=<ID={contig},length=3503>\n##FORMAT=',
+            '##FORMAT=',
+            f'##contig=<ID={contig},length=3503>\n##FORMAT=',
         )
         row = ROW.replace('1\t10', f'{contig}\t10')
-        for invalid in (header.replace(contig, contig + 'X'), header.replace('3503', '3504')):
+        for invalid in (
+            header.replace(contig, contig + 'X'),
+            header.replace('3503', '3504'),
+        ):
             self.write(invalid + row)
             with self.assertRaisesRegex(ValueError, 'Contig mismatch'):
                 self.run_intake()
