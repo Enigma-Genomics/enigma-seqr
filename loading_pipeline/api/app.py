@@ -5,13 +5,17 @@ import aiofiles
 import aiofiles.os
 from aiohttp import web, web_exceptions
 
-from loading_pipeline.api.queue_receipt import QueueFull, RequestConflict, publish_once
 from loading_pipeline.api.model import (
     DeleteFamiliesRequest,
     LoadingPipelineRequest,
     PipelineRunnerRequest,
     RebuildGtStatsRequest,
     RefreshClickhouseReferenceDataRequest,
+)
+from loading_pipeline.api.queue_receipt import (
+    QueueFullError,
+    RequestConflictError,
+    publish_once,
 )
 from loading_pipeline.lib.core.environment import Env
 from loading_pipeline.lib.logger import get_logger
@@ -45,7 +49,11 @@ async def _enqueue_request(
     if not request.body_exists:
         raise web.HTTPUnprocessableEntity
 
-    key = request.headers.get('Idempotency-Key') if model_cls is LoadingPipelineRequest else None
+    key = (
+        request.headers.get('Idempotency-Key')
+        if model_cls is LoadingPipelineRequest
+        else None
+    )
     if key is None and is_queue_full():
         return web.json_response(
             f'Pipeline queue is full. Please try again later. (limit={Env.LOADING_QUEUE_LIMIT})',
@@ -60,12 +68,17 @@ async def _enqueue_request(
     if key is not None:
         try:
             run_id = await asyncio.to_thread(
-                publish_once, loading_pipeline_queue_dir(), key, model_instance.model_dump_json(),
-                new_run_id, loading_pipeline_queue_path, Env.LOADING_QUEUE_LIMIT,
+                publish_once,
+                loading_pipeline_queue_dir(),
+                key,
+                model_instance.model_dump_json(),
+                new_run_id,
+                loading_pipeline_queue_path,
+                Env.LOADING_QUEUE_LIMIT,
             )
-        except QueueFull:
+        except QueueFullError:
             return web.json_response({'error': 'Pipeline queue is full'}, status=409)
-        except RequestConflict as error:
+        except RequestConflictError as error:
             return web.json_response({'error': str(error)}, status=409)
         except ValueError as error:
             raise web.HTTPBadRequest(reason=str(error)) from error
