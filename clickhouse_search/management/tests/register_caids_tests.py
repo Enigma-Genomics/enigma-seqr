@@ -12,105 +12,26 @@ from clickhouse_search.models.search_models import (
 )
 from reference_data.models import DataVersions
 
+def _registry_row(caid, start, ref, alt):
+    return {
+        '@id': f'http://reg.genome.network/allele/{caid}',
+        'genomicAlleles': [{
+            'chromosome': '1',
+            'coordinates': [{
+                'start': start, 'end': start + len(ref), 'referenceAllele': ref, 'allele': alt,
+            }],
+            'referenceGenome': 'GRCh38',
+        }],
+    }
+
+
 MOCK_RESPONSE = [
-    {
-        '@id': 'http://reg.genome.network/allele/CA997563840',
-        'genomicAlleles': [
-            {
-                'chromosome': '1',
-                'coordinates': [
-                    {
-                        'allele': '',  # alt allele is ''
-                        'end': 91511686,
-                        'referenceAllele': 'T',
-                        'start': 91511686,
-                    },
-                ],
-                'referenceGenome': 'GRCh38',
-            },
-        ],
-        'externalRecords': {
-            'gnomAD_4': [{'id': '1-91511686-T-G'}],
-        },  # has gnomad ID
-    },
-    {
-        '@id': 'http://reg.genome.network/allele/CA16716503',
-        'genomicAlleles': [
-            {
-                'chromosome': '1',
-                'coordinates': [
-                    {
-                        'allele': 'C',
-                        'end': 10131,
-                        'referenceAllele': '',  # ref allele is '' and does not have a gnomad ID
-                        'start': 10131,
-                    },
-                ],
-                'referenceGenome': 'GRCh38',
-            },
-        ],
-    },
-    {
-        '@id': 'http://reg.genome.network/allele/CA16716504',
-        'genomicAlleles': [
-            {
-                'chromosome': '1',
-                'coordinates': [
-                    {
-                        'allele': 'C',
-                        'end': 10131,
-                        'referenceAllele': '',  # ref allele is ''
-                        'start': 10131,
-                    },
-                ],
-                'referenceGenome': 'GRCh38',
-            },
-        ],
-        'externalRecords': {
-            'gnomAD_4': [{'id': '1-91511686-91511734'}], # has invalid gnomad ID
-        },
-    },
-    {
-        '@id': 'http://reg.genome.network/allele/CA997563845',
-        'genomicAlleles': [
-            {
-                'chromosome': '1',
-                'coordinates': [
-                    {
-                        'allele': 'A',
-                        'end': 10146,
-                        'referenceAllele': 'ACC',
-                        'start': 10146,
-                    },
-                ],
-                'referenceGenome': 'GRCh38',
-            },
-        ],
-        'externalRecords': {'gnomAD_4': [{'id': '1-10146-ACC-A'}]},
-    },
-    {
-        'description': 'Given allele cannot be mapped in consistent way to reference genome.',
-        'errorType': 'InternalServerError',
-        'inputLine': 'Cannot align NC_000001.10 [10468,10469).',
-        'message': '1\t10469\trs370233998\tC\tG\t.\t.\t.',
-    },
-    {
-        '@id': 'http://reg.genome.network/allele/CAXXX',
-        'genomicAlleles': [
-            {
-                'chromosome': '1',
-                'coordinates': [
-                    {
-                        # missing allele and referenceAllele
-                        'end': 10131,
-                        'start': 10131,
-                    },
-                ],
-                'referenceGenome': 'GRCh38',
-            },
-        ],
-    },
+    # The registry removed the VCF anchor and returned no gnomAD ID.
+    _registry_row('CA997563845', 10146, 'CC', ''),
+    _registry_row('CA997563840', 91511685, 'T', 'G'),
+    {'errorType': 'InternalServerError'},
 ]
+
 
 @mock.patch('clickhouse_search.management.commands.register_caids.logger')
 @mock.patch("clickhouse_search.management.commands.register_caids.safe_post_to_slack")
@@ -227,7 +148,11 @@ class RegisterCaidsTest(TestCase):
                 }, strict_match=False),
             ],
             status=200,
-            json=MOCK_RESPONSE
+            json=MOCK_RESPONSE,
+        )
+        responses.add(
+            responses.PUT, "https://reg.genome.network/alleles", status=200,
+            json=[_registry_row('CA16716503', 10131, '', 'C'), {'errorType': 'InternalServerError'}],
         )
         call_command("register_caids", batch_size=3)
         self.assertEqual(len(responses.calls), 2)
@@ -252,23 +177,14 @@ class RegisterCaidsTest(TestCase):
             ],
         )
         mock_safe_post_to_slack.assert_has_calls([
-            mock.call(SEQR_SLACK_DATA_ALERTS_NOTIFICATION_CHANNEL, "Registered Clingen Allele IDs for 7 recently loaded GRCh38 variants"),
+            mock.call(SEQR_SLACK_DATA_ALERTS_NOTIFICATION_CHANNEL, "Matched ClinGen Allele IDs for 2 of 5 recently loaded GRCh38 variants (3 unmatched)"),
         ])
         dv_37 = DataVersions.objects.get(data_model_name='37/ClingenAlleleRegistry')
         self.assertEqual(dv_37.version, '11')
         dv_38 = DataVersions.objects.get(data_model_name='38/ClingenAlleleRegistry')
         self.assertEqual(dv_38.version, '10')
-        mock_logger.info.assert_called_with(
-            "3 registered variant(s) cannot be mapped back to ours. \n"
-            "First unmappable variant:\n{'@id': 'http://reg.genome.network/allele/CA16716503', 'genomicAlleles': [{'chromosome': '1', 'coordinates': [{'allele': 'C', 'end': 10131, 'referenceAllele': '', 'start': 10131}], 'referenceGenome': 'GRCh38'}]}"
-        )
-        mock_logger.warning.assert_called_with(
-            '1 failed. First error: \n'
-            'TYPE: InternalServerError\n'
-            'DESCRIPTION: Given allele cannot be mapped in consistent way to reference genome.\n'
-            'MESSAGE: 1\t10469\trs370233998\tC\tG\t.\t.\t.\n'
-            'INPUT_LINE: Cannot align NC_000001.10 [10468,10469).',
-        )
+        mock_logger.info.assert_called_with("Matched CAIDs to 0 of 2 submitted variants")
+        mock_logger.warning.assert_called_with("Registry errors: 1, unmatched variants: 2")
         self.assertListEqual(list(VariantDetailsSnvIndel.objects.order_by('key').values_list('variant_id', 'caid')), [
             ('1-10439-AC-A', 'CA16717152'),
             ('1-38724419-T-G', None),
