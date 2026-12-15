@@ -73,6 +73,9 @@ class PaLocusListAPITest(ReferenceDataCommandTestCase, BaseLocusListAPITest):
         au_panels_p1_json = _get_json_from_file('panelapp/test_resources/au_panelapp_panels_p1.json')
         au_panels_p2_json = _get_json_from_file('panelapp/test_resources/au_panelapp_panels_p2.json')
         au_genes_json = _get_json_from_file('panelapp/test_resources/au_panelapp_genes.json')
+        for row in au_genes_json['results']:
+            releases = row['gene_data']['ensembl_genes']['GRch38']
+            releases['115'] = releases.pop('90')
         au_genes_json_260 = {
             **au_genes_json,
             'results': au_genes_json['results'][:2]
@@ -127,12 +130,12 @@ class PaLocusListAPITest(ReferenceDataCommandTestCase, BaseLocusListAPITest):
         self.assert_json_logs(None, [
             ('Updating PanelAppAU', None),
             ('Found 2 new and 0 existing panels to load', None),
-            ('create 2 LocusLists', {'dbUpdate': {
+            ('Importing panel id 260', None),
+            ('create 1 LocusLists', {'dbUpdate': {
                 'dbEntity': 'LocusList',
-                'entityIds': ['LL00007_hereditary_haemorrhagi', 'LL00008_hereditary_neuropathy_'],
+                'entityIds': ['LL00007_hereditary_haemorrhagi'],
                 'updateType': 'bulk_create',
             }}),
-            ('Importing panel id 260', None),
             ('update PaLocusList 7', {'dbUpdate': {
                 'dbEntity': 'PaLocusList',
                 'entityId': 7,
@@ -140,18 +143,29 @@ class PaLocusListAPITest(ReferenceDataCommandTestCase, BaseLocusListAPITest):
                 'updateFields': ['disease_group', 'status', 'version', 'version_created'],
             }}),
             ('Bulk updating genes for list Hereditary Haemorrhagic Telangiectasia', None),
+            ('update 1 LocusLists', {'dbUpdate': {
+                'dbEntity': 'LocusList',
+                'entityIds': ['LL00007_hereditary_haemorrhagi'],
+                'updateFields': ['description'],
+                'updateType': 'bulk_update',
+            }}),
             ('Importing panel id 3069', None),
+            ("Genes found in panel 3069 but not in reference data, ignoring genes ['ENSG00000104728']", {'severity': 'WARNING'}),
+            ('create 1 LocusLists', {'dbUpdate': {
+                'dbEntity': 'LocusList',
+                'entityIds': ['LL00008_hereditary_neuropathy_'],
+                'updateType': 'bulk_create',
+            }}),
             ('update PaLocusList 8', {'dbUpdate': {
                 'dbEntity': 'PaLocusList',
                 'entityId': 8,
                 'updateType': 'update',
                 'updateFields': ['disease_group', 'status', 'version', 'version_created'],
             }}),
-            ("Genes found in panel 3069 but not in reference data, ignoring genes ['ENSG00000104728']", {'severity': 'WARNING'}),
             ('Bulk updating genes for list Hereditary Neuropathy_CMT - isolated', None),
-            ('update 2 LocusLists', {'dbUpdate': {
+            ('update 1 LocusLists', {'dbUpdate': {
                 'dbEntity': 'LocusList',
-                'entityIds': ['LL00007_hereditary_haemorrhagi', 'LL00008_hereditary_neuropathy_'],
+                'entityIds': ['LL00008_hereditary_neuropathy_'],
                 'updateFields': ['description'],
                 'updateType': 'bulk_update',
             }}),
@@ -159,12 +173,12 @@ class PaLocusListAPITest(ReferenceDataCommandTestCase, BaseLocusListAPITest):
             ('Loaded 2 PanelAppAU records', None),
             ('Updating PanelAppUK', None),
             ('Found 1 new and 0 existing panels to load', None),
+            ('Importing panel id 260', None),
             ('create 1 LocusLists', {'dbUpdate': {
                 'dbEntity': 'LocusList',
                 'entityIds': ['LL00009_auditory_neuropathy_sp'],
                 'updateType': 'bulk_create',
             }}),
-            ('Importing panel id 260', None),
             ('update PaLocusList 9', {'dbUpdate': {
                 'dbEntity': 'PaLocusList',
                 'entityId': 9,
