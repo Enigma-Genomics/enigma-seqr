@@ -1,6 +1,9 @@
+from bisect import bisect_left
 from collections import defaultdict
+from functools import lru_cache
 import hashlib
 import logging
+import os
 import re
 import requests
 from requests.adapters import HTTPAdapter
@@ -104,7 +107,7 @@ def requests_retry_session():
         total=5,
         backoff_factor=1,
         status_forcelist=[500, 502, 503, 504],
-        allowed_methods={"PUT"},
+        allowed_methods={"GET", "PUT"},
     )
     s.mount("http://", HTTPAdapter(max_retries=retries))
     s.mount("https://", HTTPAdapter(max_retries=retries))
@@ -145,7 +148,92 @@ def _vcf_key(variant_id):
     return _allele_key(chrom, int(pos) - 1, ref, alt)
 
 
-def _registry_matches(record, genome_version, submitted):
+# Limit reference I/O for malformed records and very long repeats. Distance
+# only selects candidates. Both edits must produce the same alternate sequence.
+MAX_SHIFT = 1024
+
+
+@lru_cache(maxsize=2)
+def _reference_reader(version):
+    """Optional pinned, uncompressed GCS FASTA. Read only the required windows."""
+    prefix = f"CLINGEN_GRCH{version}_"
+    url = os.environ.get(prefix + "FASTA_URL")
+    if not url:
+        return None
+    generation = os.environ[prefix + "FASTA_GENERATION"]
+    checksum = os.environ[prefix + "FAI_SHA256"]
+    if not url.startswith("https://storage.googleapis.com/") or not generation.isdecimal():
+        raise CommandError("Invalid ClinGen reference configuration")
+    session = requests_retry_session()
+
+    @lru_cache(maxsize=1)
+    def index():
+        response = session.get(url + ".fai", timeout=30, allow_redirects=False)
+        if response.status_code != 200 or hashlib.sha256(response.content).hexdigest() != checksum:
+            raise CommandError("ClinGen reference index verification failed")
+        rows = (line.split() for line in response.text.splitlines())
+        return {row[0]: tuple(map(int, row[1:5])) for row in rows}
+
+    def read(chrom, start, end):
+        entry = index().get("chr" + chrom) or index().get(chrom)
+        if not entry or not 0 <= start < end <= entry[0]:
+            return None
+        _, offset, bases, width = entry
+
+        def byte_offset(pos):
+            line, column = divmod(pos, bases)
+            return offset + line * width + column
+
+        interval = f"{byte_offset(start)}-{byte_offset(end - 1)}"
+        with session.get(
+            url, params={"generation": generation}, headers={"Range": f"bytes={interval}"},
+            timeout=30, allow_redirects=False, stream=True,
+        ) as response:
+            if (
+                response.status_code != 206 or response.headers.get("x-goog-generation") != generation
+                or not response.headers.get("Content-Range", "").startswith(f"bytes {interval}/")
+            ):
+                raise CommandError("ClinGen reference range verification failed")
+            seq = "".join(response.content.decode("ascii").split()).upper()
+            if len(seq) != end - start:
+                raise CommandError("Incomplete ClinGen reference window")
+            return seq
+
+    return read
+
+
+def _shifted_matches(key, indels, read):
+    """Check right-shifted registry edits against original, anchored VCF rows."""
+    chrom, start, ref, alt = key
+    if bool(ref) == bool(alt) or not re.fullmatch("[ACGT]+", ref or alt):
+        return
+    group = indels.get((chrom, len(ref), len(alt)), [])
+    first = bisect_left(group, (start - MAX_SHIFT,))
+    last = bisect_left(group, (start,))
+    for left, variant_id in group[first:last]:
+        _, _, deleted, inserted = _vcf_key(variant_id)
+        motif = deleted or inserted
+        shift = (start - left) % len(motif)
+        if motif[shift:] + motif[:shift] != (ref or alt):
+            continue
+        _, pos, original_ref, original_alt = variant_id.split("-")
+        begin = int(pos) - 1
+        end = max(begin + len(original_ref), start + len(ref))
+        if end - begin > MAX_SHIFT * 2 or not re.fullmatch("[ACGT]+", original_ref + original_alt):
+            continue
+        sequence = read(chrom, begin, end)
+        if not sequence or not re.fullmatch("[ACGT]+", sequence):
+            continue
+        offset = start - begin
+        if not sequence.startswith(original_ref) or sequence[offset:offset + len(ref)] != ref:
+            continue
+        vcf_result = original_alt + sequence[len(original_ref):]
+        registry_result = sequence[:offset] + alt + sequence[offset + len(ref):]
+        if vcf_result == registry_result:
+            yield variant_id
+
+
+def _registry_matches(record, genome_version, submitted, indels=None, read=None):
     matches = set()
     for genome in record.get("genomicAlleles") or []:
         if genome.get("referenceGenome") != f"GRCh{genome_version}":
@@ -162,6 +250,8 @@ def _registry_matches(record, genome_version, submitted):
             continue
         key = _allele_key(genome["chromosome"], start, ref, alt)
         matches.update(submitted.get(key, ()))
+        if read and indels:
+            matches.update(_shifted_matches(key, indels, read))
         # Preserve assembly-specific gnomAD matches for repeat-shifted indels.
         if not ref or not alt:
             external = record.get("externalRecords") or {}
@@ -197,6 +287,15 @@ def handle_api_response(
     for variant in variants:
         submitted[_vcf_key(variant.variant_id)].add(variant.variant_id)
 
+    read = _reference_reader(genome_version)
+    indels = defaultdict(list)
+    if read:
+        for (chrom, start, ref, alt), ids in submitted.items():
+            if bool(ref) != bool(alt):
+                indels[chrom, len(ref), len(alt)].extend((start, vid) for vid in ids)
+        for group in indels.values():
+            group.sort()
+
     candidates = defaultdict(set)
     errors = 0
     for record in response_json:
@@ -207,7 +306,7 @@ def handle_api_response(
         if not re.fullmatch(r"CA[0-9]+", caid):
             errors += 1
             continue
-        matches = _registry_matches(record, genome_version, submitted)
+        matches = _registry_matches(record, genome_version, submitted, indels, read)
         if len(matches) == 1:
             candidates[next(iter(matches))].add(caid)
 
