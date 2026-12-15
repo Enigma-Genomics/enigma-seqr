@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 import requests
 from django.utils import timezone
 from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_exception_type
@@ -10,27 +12,80 @@ logger = SeqrLogger(__name__)
 
 REQUEST_TIMEOUT_S = 300
 
-class TooManyRequestsError(Exception):
-    pass
+
+class TransientPanelError(Exception):
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = int(retry_after) if retry_after and retry_after.isdecimal() else 0
 
 
-def get_valid_panel_genes(panel_app_id, panel, panels_api_url, genes_by_panel_id, gene_ids_to_gene):
-    if len(genes_by_panel_id[panel_app_id]) != panel['stats']['number_of_genes']:
-        panel_genes_url = f'{panels_api_url}/{panel_app_id}/genes'
-        _get_all_genes(panel_app_id, panel_genes_url, genes_by_panel_id)
+def _wait_for_panel(retry_state):
+    delay = wait_exponential(multiplier=1, min=4, max=60)(retry_state)
+    return max(delay, min(120, getattr(retry_state.outcome.exception(), 'retry_after', 0)))
 
-    panel_genes_by_id = {
-        gene['gene_data']['ensembl_genes'].get('GRch38', {}).get('90', {}).get('ensembl_id'): gene
-        for gene in genes_by_panel_id[panel_app_id] if isinstance(gene.get('gene_data', {}).get('ensembl_genes'), dict)
+
+@retry(
+    retry=retry_if_exception_type((
+        MaxRetryError, TransientPanelError, requests.ConnectionError, requests.Timeout,
+        requests.exceptions.ChunkedEncodingError, requests.exceptions.JSONDecodeError,
+    )),
+    wait=_wait_for_panel,
+    stop=stop_after_attempt(5),
+)
+def _get_page(url):
+    response = requests.get(url, timeout=REQUEST_TIMEOUT_S)
+    if response.status_code == 429 or 500 <= response.status_code < 600:
+        raise TransientPanelError(f'PanelApp returned HTTP {response.status_code}', response.headers.get('Retry-After'))
+    response.raise_for_status()
+    page = response.json()
+    if not isinstance(page, dict) or not isinstance(page.get('results'), list):
+        raise TransientPanelError('Invalid PanelApp page')
+    return page
+
+
+def _panel_gene_id(gene):
+    releases = (gene.get('gene_data') or {}).get('ensembl_genes')
+    if not isinstance(releases, dict):
+        return None
+    # Preserve existing UK mappings when a later release remaps a gene.
+    # Providers without release 90 must supply an unambiguous stable ID.
+    legacy = ((releases.get('GRch38') or {}).get('90') or {}).get('ensembl_id')
+    if legacy:
+        return legacy
+    ids = {
+        data['ensembl_id']
+        for build in ('GRch38', 'GRCh38')
+        for data in (releases.get(build) or {}).values()
+        if isinstance(data, dict) and data.get('ensembl_id')
     }
-    valid_panel_genes = {
-        gene_id: panel_gene for gene_id, panel_gene in panel_genes_by_id.items() if gene_id and gene_id in gene_ids_to_gene
-    }
-    if len(panel_genes_by_id) > len(valid_panel_genes):
-        invalid_items = sorted(set(panel_genes_by_id.keys()) - set(valid_panel_genes.keys()))
+    if len(ids) > 1:
+        raise ValueError('Conflicting GRCh38 Ensembl IDs across panel releases')
+    return next(iter(ids), None)
+
+
+def get_valid_panel_genes(panel_app_id, panel, panels_api_url, gene_ids_to_gene):
+    # Superpanels may include records from component panels. Never reuse a
+    # partial component list or mutate another panel's records while parsing.
+    genes = _get_all_genes(panel_app_id, f'{panels_api_url}/{panel_app_id}/genes', defaultdict(list))
+    valid_panel_genes = {}
+    unknown_ids = set()
+    missing = 0
+    for gene in genes[panel_app_id]:
+        gene_id = _panel_gene_id(gene)
+        if not gene_id:
+            missing += 1
+        elif gene_id not in gene_ids_to_gene:
+            unknown_ids.add(gene_id)
+        else:
+            valid_panel_genes[gene_id] = gene
+
+    if missing:
+        logger.warning(f'Panel {panel_app_id}: {missing} records missing a GRCh38 Ensembl ID', user=None)
+    if unknown_ids:
         logger.warning('Genes found in panel {} but not in reference data, ignoring genes {}'
-                       .format(panel_app_id, invalid_items), user=None)
-
+                       .format(panel_app_id, sorted(unknown_ids)), user=None)
+    if panel['stats']['number_of_genes'] and not valid_panel_genes:
+        raise ValueError('No panel genes matched the reference')
     return valid_panel_genes
 
 
@@ -57,8 +112,6 @@ def update_locus_list_genes_bulk(seqr_locus_list, panel_genes_by_id):
 
 
 def _parse_pa_locus_list_gene(seqr_locus_list_gene, panel_gene_json):
-    del panel_gene_json['panel']  # No need to keep panel info
-    del panel_gene_json['gene_data']  # No need to keep gene info as Seqr already maintain info
     return dict(
         seqr_locus_list_gene=seqr_locus_list_gene,
         confidence_level=panel_gene_json.get('confidence_level'),
@@ -70,8 +123,7 @@ def _parse_pa_locus_list_gene(seqr_locus_list_gene, panel_gene_json):
 
 
 def get_updated_panels(panels_url, existing_list_versions):
-    resp = requests.get(panels_url, timeout=REQUEST_TIMEOUT_S)
-    resp_json = resp.json()
+    resp_json = _get_page(panels_url)
     for result in resp_json.get('results', []):
         current_version = existing_list_versions.get(result.get('id'))
         if result.get('version') != current_version and result.get('stats', {}).get('number_of_genes', 0) > 0:
@@ -83,18 +135,7 @@ def get_updated_panels(panels_url, existing_list_versions):
 
 
 def _get_all_genes(panel_app_id: int, genes_url: str, results_by_panel_id: dict):
-    @retry(
-        retry=retry_if_exception_type((MaxRetryError, TooManyRequestsError)),
-        wait=wait_exponential(multiplier=1, min=4, max=20),
-        stop=stop_after_attempt(5),
-    )
-    def _get(url):
-        resp = requests.get(url, timeout=REQUEST_TIMEOUT_S)
-        if resp.status_code == 429:
-            raise TooManyRequestsError()
-        return resp.json()
-
-    resp_json = _get(genes_url)
+    resp_json = _get_page(genes_url)
     for result in resp_json.get('results', []):
         panel_id = result.get('panel', {}).get('id')
         if panel_id:

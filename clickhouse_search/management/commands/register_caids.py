@@ -1,11 +1,12 @@
-import dataclasses
+from collections import defaultdict
 import hashlib
 import logging
+import re
 import requests
 from requests.adapters import HTTPAdapter
 from requests.exceptions import HTTPError
 import time
-from typing import Literal, Union, Optional
+from typing import Literal, Union
 from urllib3.util.retry import Retry
 
 from django.db.models import Max
@@ -97,32 +98,6 @@ HTTP_REQUEST_TIMEOUT_S = 420
 VCF_DEFAULT_VALUE = "."
 
 
-@dataclasses.dataclass
-class AlleleRegistryError:
-    error_type: str
-    description: str
-    message: str
-    input_line: Optional[str]
-
-    @classmethod
-    def from_api_response(cls, response: dict):
-        return cls(
-            error_type=response["errorType"],
-            description=response.get("description"),
-            message=response.get("message"),
-            input_line=response.get("inputLine"),
-        )
-
-    def __str__(self) -> str:
-        msg = (
-            f"\nTYPE: {self.error_type}"
-            f"\nDESCRIPTION: {self.description}\nMESSAGE: {self.message}"
-        )
-        return (
-            msg if self.input_line is None else f"{msg}\nINPUT_LINE: {self.input_line}"
-        )
-
-
 def requests_retry_session():
     s = requests.Session()
     retries = Retry(
@@ -150,75 +125,100 @@ def build_url(
     return f"{base_url}&gbLogin={login}&gbTime={gb_time}&gbToken={token}"
 
 
+def _allele_key(chrom, start, ref, alt):
+    """Represent both VCF and registry alleles as a zero-based edit."""
+    chrom = chrom.removeprefix("chr")
+    if chrom == "MT":
+        chrom = "M"
+    # Remove VCF padding without moving an edit through a repeat.
+    prefix = 0
+    while prefix < min(len(ref), len(alt)) and ref[prefix] == alt[prefix]:
+        prefix += 1
+    ref, alt = ref[prefix:], alt[prefix:]
+    while ref and alt and ref[-1] == alt[-1]:
+        ref, alt = ref[:-1], alt[:-1]
+    return chrom, start + prefix, ref, alt
+
+
+def _vcf_key(variant_id):
+    chrom, pos, ref, alt = variant_id.split("-")
+    return _allele_key(chrom, int(pos) - 1, ref, alt)
+
+
+def _registry_matches(record, genome_version, submitted):
+    matches = set()
+    for genome in record.get("genomicAlleles") or []:
+        if genome.get("referenceGenome") != f"GRCh{genome_version}":
+            continue
+        coords = genome.get("coordinates") or []
+        if len(coords) != 1 or not genome.get("chromosome"):
+            continue
+        coord = coords[0]
+        start, end = coord.get("start"), coord.get("end")
+        ref, alt = coord.get("referenceAllele"), coord.get("allele")
+        if not isinstance(ref, str) or not isinstance(alt, str) or ref == alt:
+            continue
+        if not isinstance(start, int) or start < 0 or end != start + len(ref):
+            continue
+        key = _allele_key(genome["chromosome"], start, ref, alt)
+        matches.update(submitted.get(key, ()))
+        # Preserve assembly-specific gnomAD matches for repeat-shifted indels.
+        if not ref or not alt:
+            external = record.get("externalRecords") or {}
+            for entry in external.get(ALLELE_REGISTRY_GNOMAD_IDS[genome_version]) or []:
+                variant_id = entry.get("id")
+                if not isinstance(variant_id, str) or not re.fullmatch(
+                    r"(?:chr)?(?:[0-9]+|X|Y|MT?)-[1-9][0-9]*-[ACGT]+-[ACGT]+", variant_id,
+                ):
+                    continue
+                external_key = _vcf_key(variant_id)
+                if external_key[0] == key[0] and len(external_key[2]) - len(external_key[3]) == len(ref) - len(alt):
+                    matches.update(submitted.get(external_key, ()))
+    return matches
+
+
 def handle_api_response(
     genome_version: Literal[GENOME_VERSION_GRCh37, GENOME_VERSION_GRCh38],
     response: requests.Response,
+    variants: Union[list[VariantDetailsGRCh37SnvIndel], list[VariantDetailsSnvIndel]],
 ) -> dict[str, str]:
     if not response.ok:
         raise HTTPError(f"Unexpected AR response code: {response.status_code}")
     response_json = response.json()
-    if "errorType" in response_json:
-        error = AlleleRegistryError.from_api_response(response_json)
-        logger.error(error)
-        raise HTTPError(error.message)
+    if isinstance(response_json, dict) and "errorType" in response_json:
+        raise HTTPError(f"Allele Registry error: {response_json['errorType']}")
     elif not isinstance(response_json, list):
         raise HTTPError(f"Unexpected AR response type: {type(response_json)}")
 
-    mapped_variants, errors, unmapped_variants = {}, [], []
-    for allele_response in response_json:
-        if "errorType" in allele_response:
-            errors.append(
-                AlleleRegistryError.from_api_response(allele_response),
-            )
+    if len(response_json) != len(variants):
+        raise HTTPError(f"Registry returned {len(response_json)} responses for {len(variants)} variants")
+
+    submitted = defaultdict(set)
+    for variant in variants:
+        submitted[_vcf_key(variant.variant_id)].add(variant.variant_id)
+
+    candidates = defaultdict(set)
+    errors = 0
+    for record in response_json:
+        if not isinstance(record, dict) or "errorType" in record:
+            errors += 1
             continue
-
-        # Extract CAID and allele info
-        try:
-            caid = allele_response["@id"].split("/")[-1]
-            allele_info = next(
-                record
-                for record in allele_response["genomicAlleles"]
-                if record["referenceGenome"] == f"GRCh{genome_version}"
-            )
-            chrom = allele_info["chromosome"]
-            pos = allele_info["coordinates"][0]["end"]
-            ref = allele_info["coordinates"][0]["referenceAllele"]
-            alt = allele_info["coordinates"][0]["allele"]
-        except (KeyError, StopIteration):
-            unmapped_variants.append(allele_response)
+        caid = str(record.get("@id")).rsplit("/", 1)[-1]
+        if not re.fullmatch(r"CA[0-9]+", caid):
+            errors += 1
             continue
+        matches = _registry_matches(record, genome_version, submitted)
+        if len(matches) == 1:
+            candidates[next(iter(matches))].add(caid)
 
-        if ref == "" or alt == "":
-            # AR will turn alleles like ["A","ATT"] to ["", "TT"] so try using gnomad IDs instead
-            if "externalRecords" in allele_response:
-                gnomad_id = allele_response["externalRecords"][
-                    ALLELE_REGISTRY_GNOMAD_IDS[genome_version]
-                ][0]["id"]
-                parts = gnomad_id.split("-")
-                if len(parts) != 4:
-                    unmapped_variants.append(allele_response)
-                    continue
-                chrom, pos, ref, alt = parts
-            else:
-                unmapped_variants.append(allele_response)
-                continue
-
-        if chrom == 'MT':
-            chrom = 'M'
-        mapped_variants[f"{chrom}-{pos}-{ref}-{alt}"] = caid
-    logger.info(
-        f"{len(response_json) - len(errors)} out of {len(response_json)} variants returned CAID(s)",
-    )
-    if unmapped_variants:
-        logger.info(
-            f"{len(unmapped_variants)} registered variant(s) cannot be mapped back to ours. "
-            f"\nFirst unmappable variant:\n{unmapped_variants[0]}",
-        )
-    if errors:
+    # Never pair by response order or let a later CAID overwrite a conflict.
+    mapped = {key: next(iter(ids)) for key, ids in candidates.items() if len(ids) == 1}
+    logger.info(f"Matched CAIDs to {len(mapped)} of {len(variants)} submitted variants")
+    if errors or len(mapped) != len(variants):
         logger.warning(
-            f"{len(errors)} failed. First error: {errors[0]}",
+            f"Registry errors: {errors}, unmatched variants: {len(variants) - len(mapped)}"
         )
-    return mapped_variants
+    return mapped
 
 
 def register_caids(
@@ -252,7 +252,7 @@ def register_caids(
         data=data,
         timeout=HTTP_REQUEST_TIMEOUT_S,
     )
-    mapped_variants = handle_api_response(genome_version, res)
+    mapped_variants = handle_api_response(genome_version, res, variants)
     max_key_id = -1
     update_variants = []
     for variant in variants:
@@ -287,8 +287,45 @@ class Command(BaseCommand):
             help="Number of variants to process per batch",
         )
 
+        parser.add_argument(
+            "--retry-missing", nargs=3, type=int, metavar=("BUILD", "FIRST_KEY", "LAST_KEY"),
+            help="Preview missing CAIDs within a previously processed inclusive range (build 37 or 38)",
+        )
+        parser.add_argument(
+            "--apply-retry", action="store_true",
+            help="Submit previously processed missing variants and save unambiguous matches",
+        )
+
+    @staticmethod
+    def _retry_missing(build, first_key, last_key, batch_size, apply):
+        models = {GENOME_VERSION_GRCh37: VariantDetailsGRCh37SnvIndel, GENOME_VERSION_GRCh38: VariantDetailsSnvIndel}
+        version = str(build)
+        if version not in models or not 1 <= first_key <= last_key <= 2**32 - 1:
+            raise CommandError("Expected build 37 or 38 and a valid inclusive key range")
+        checkpoint = DataVersions.objects.filter(data_model_name=f"{version}/ClingenAlleleRegistry").first()
+        if not checkpoint or last_key > int(checkpoint.version):
+            raise CommandError("Retry range must be entirely behind the completed checkpoint")
+        model = models[version]
+        missing = matched = 0
+        for start in range(first_key, last_key + 1, batch_size):
+            end = min(start + batch_size - 1, last_key)
+            batch = [v for v in join_series(model, start, end) if not v.caid]
+            missing += len(batch)
+            if batch and apply:
+                _, updates = register_caids(version, batch)
+                if updates:
+                    model.objects.using("clickhouse_write").bulk_update(updates, ["caid"])
+                    matched += len(updates)
+        logger.info(f"GRCh{version} retry: {missing} missing, {matched} matched, preview={not apply}")
+
     def handle(self, *args, **options):
         batch_size = options["batch_size"]
+        if batch_size < 1:
+            raise CommandError("Batch size must be positive")
+        if options.get("retry_missing"):
+            return self._retry_missing(*options["retry_missing"], batch_size, options["apply_retry"])
+        if options.get("apply_retry"):
+            raise CommandError("--apply-retry requires --retry-missing")
         for genome_version, variant_details_model, entries_model in [
             (GENOME_VERSION_GRCh37, VariantDetailsGRCh37SnvIndel, EntriesGRCh37SnvIndel),
             (GENOME_VERSION_GRCh38, VariantDetailsSnvIndel, EntriesSnvIndel),
@@ -305,9 +342,10 @@ class Command(BaseCommand):
                 )
                 version_obj.save()
 
-            min_key = curr_key = max_key = int(version_obj.version)
+            curr_key = int(version_obj.version)
+            submitted = matched = 0
             logger.info(
-                f'Attempting to register caids from key: {min_key}'
+                f'Attempting to register caids from key: {curr_key}'
             )
             while True:
                 qs = join_series(
@@ -322,6 +360,8 @@ class Command(BaseCommand):
                 try:
                     max_key, update_variants = register_caids(genome_version, variants)
                     variant_details_model.objects.using('clickhouse_write').bulk_update(update_variants, ["caid"])
+                    submitted += len(variants)
+                    matched += len(update_variants)
                     # Save current key on every iteration
                     curr_key = max_key
                     version_obj.version = curr_key
@@ -334,9 +374,11 @@ class Command(BaseCommand):
                         f"Failed in {genome_version}/ClingenAlleleRegistry curr_key: {curr_key}"
                     ) from e
 
-
-            if min_key != max_key:
-                slack_message = f"Registered Clingen Allele IDs for {max_key - min_key} recently loaded GRCh{genome_version} variants"
+            if submitted:
+                slack_message = (
+                    f"Matched ClinGen Allele IDs for {matched} of {submitted} recently loaded "
+                    f"GRCh{genome_version} variants ({submitted - matched} unmatched)"
+                )
                 safe_post_to_slack(
                     SEQR_SLACK_DATA_ALERTS_NOTIFICATION_CHANNEL,
                     slack_message,
