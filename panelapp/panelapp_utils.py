@@ -63,6 +63,29 @@ def _panel_gene_id(gene):
     return next(iter(ids), None)
 
 
+# Verified against GENCODE v39 metadata.HGNC transcripts and GRCh38 loci.
+# A symbol or an overlapping gene alone cannot identify a replacement ID.
+_GENCODE_39_PANEL_IDS = {
+    ("ENSG00000291237", "HGNC:11180", "SOD2"): "ENSG00000112096",
+    ("ENSG00000310517", "HGNC:1515", "CAST"): "ENSG00000153113",
+    ("ENSG00000290292", "HGNC:20164", "HOMEZ"): "ENSG00000215271",
+}
+
+
+def _reference_gene_id(gene, reference):
+    gene_id = _panel_gene_id(gene)
+    if not gene_id or gene_id in reference:
+        return gene_id
+    data = gene.get("gene_data") or {}
+    key = gene_id, data.get("hgnc_id"), data.get("gene_symbol")
+    replacement = _GENCODE_39_PANEL_IDS.get(key)
+    if replacement and replacement in reference:
+        from reference_data.models import GeneInfo
+        if GeneInfo.CURRENT_VERSION == "39":
+            return replacement
+    return gene_id
+
+
 def get_valid_panel_genes(panel_app_id, panel, panels_api_url, gene_ids_to_gene):
     # Superpanels may include records from component panels. Never reuse a
     # partial component list or mutate another panel's records while parsing.
@@ -71,12 +94,14 @@ def get_valid_panel_genes(panel_app_id, panel, panels_api_url, gene_ids_to_gene)
     unknown_ids = set()
     missing = 0
     for gene in genes[panel_app_id]:
-        gene_id = _panel_gene_id(gene)
+        gene_id = _reference_gene_id(gene, gene_ids_to_gene)
         if not gene_id:
             missing += 1
         elif gene_id not in gene_ids_to_gene:
             unknown_ids.add(gene_id)
         else:
+            if gene_id in valid_panel_genes and _panel_gene_id(valid_panel_genes[gene_id]) != _panel_gene_id(gene):
+                raise ValueError("Multiple PanelApp IDs map to the same reference gene")
             valid_panel_genes[gene_id] = gene
 
     if missing:
